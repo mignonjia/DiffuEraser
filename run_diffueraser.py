@@ -41,6 +41,7 @@ def main():
     parser.add_argument('--diffueraser_path', type=str, default="weights/diffuEraser" , help='Path to DiffuEraser')
     parser.add_argument('--propainter_model_dir', type=str, default="weights/propainter" , help='Path to priori model')
     parser.add_argument('--in_memory_priori', action='store_true', help='Keep ProPainter priori frames in memory instead of writing/reading priori.mp4')
+    parser.add_argument('--tensorized_inputs', action='store_true', help='Use batched tensor preparation for DiffuEraser inputs')
     args = parser.parse_args()
                   
     if not os.path.exists(args.save_path):
@@ -84,7 +85,8 @@ def main():
     guidance_scale = None    # The default value is 0.  
     video_inpainting_sd.forward(args.input_video, args.input_mask, priori_path, output_path,
                                 max_img_size = args.max_img_size, video_length=args.video_length, mask_dilation_iter=args.mask_dilation_iter,
-                                guidance_scale=guidance_scale, priori_frames=priori_frames)
+                                guidance_scale=guidance_scale, priori_frames=priori_frames,
+                                tensorized_inputs=args.tensorized_inputs)
     
     end_time = time.time()  
     inference_time = end_time - start_time  

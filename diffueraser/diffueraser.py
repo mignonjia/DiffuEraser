@@ -71,6 +71,23 @@ def resize_frames(frames, size=None):
         
     return frames
 
+def pil_images_to_normalized_tensor(images, size=None, grayscale=False):
+    arrays = []
+    for image in images:
+        if size is not None and image.size != size:
+            image = image.resize(size, Image.NEAREST if grayscale else Image.BILINEAR)
+        image = image.convert("L" if grayscale else "RGB")
+        array = np.asarray(image, dtype=np.float32)
+        if grayscale:
+            array = array[:, :, None]
+        arrays.append(array)
+    tensor = torch.from_numpy(np.stack(arrays, axis=0)).permute(0, 3, 1, 2).contiguous()
+    return tensor / 127.5 - 1.0
+
+def rgb_arrays_to_normalized_tensor(arrays):
+    tensor = torch.from_numpy(np.asarray(arrays, dtype=np.float32)).permute(0, 3, 1, 2).contiguous()
+    return tensor / 127.5 - 1.0
+
 def read_mask(validation_mask, fps, n_total_frames, img_size, mask_dilation_iter, frames):
     cap = cv2.VideoCapture(validation_mask)
     if not cap.isOpened():
@@ -114,6 +131,51 @@ def read_mask(validation_mask, fps, n_total_frames, img_size, mask_dilation_iter
 
     return masks, masked_images
 
+def read_mask_tensorized(validation_mask, fps, n_total_frames, img_size, mask_dilation_iter, frame_arrays):
+    cap = cv2.VideoCapture(validation_mask)
+    if not cap.isOpened():
+        print("Error: Could not open mask video.")
+        exit()
+    mask_fps = cap.get(cv2.CAP_PROP_FPS)
+    if mask_fps != fps:
+        cap.release()
+        raise ValueError("The frame rate of all input videos needs to be consistent.")
+
+    masks = []
+    masked_arrays = []
+    mask_arrays = []
+    idx = 0
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        if idx >= n_total_frames:
+            break
+        mask = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if (mask.shape[1], mask.shape[0]) != img_size:
+            mask = cv2.resize(mask, img_size, interpolation=cv2.INTER_NEAREST)
+        m = np.array(mask > 0).astype(np.uint8)
+        m = cv2.erode(
+            m,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)),
+            iterations=1,
+        )
+        m = cv2.dilate(
+            m,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)),
+            iterations=mask_dilation_iter,
+        )
+
+        mask_array = (m * 255).astype(np.uint8)
+        masks.append(Image.fromarray(mask_array))
+        mask_arrays.append(mask_array)
+        masked_arrays.append((frame_arrays[idx] * (1.0 - mask_array[:, :, None].astype(np.float32) / 255.0)).astype(np.uint8))
+        idx += 1
+    cap.release()
+
+    masked_images = [Image.fromarray(array) for array in masked_arrays]
+    return masks, masked_images, np.stack(mask_arrays, axis=0), np.stack(masked_arrays, axis=0)
+
 def read_priori(priori, fps, n_total_frames, img_size):
     cap = cv2.VideoCapture(priori)
     if not cap.isOpened():
@@ -142,6 +204,10 @@ def read_priori(priori, fps, n_total_frames, img_size):
     os.remove(priori) # remove priori 
 
     return prioris
+
+def prepare_priori_frames(priori_frames, n_total_frames, img_size):
+    prioris = priori_frames[:n_total_frames]
+    return [img if img.size == img_size else img.resize(img_size) for img in prioris]
 
 def read_video(validation_image, video_length, nframes, max_img_size):
     vframes, aframes, info = torchvision.io.read_video(filename=validation_image, pts_unit='sec', end_pts=video_length) # RGB
@@ -173,6 +239,11 @@ def read_video(validation_image, video_length, nframes, max_img_size):
         img_size = frames[0].size
 
     return frames, fps, img_size, n_clip, n_total_frames
+
+def read_video_tensorized(validation_image, video_length, nframes, max_img_size):
+    frames, fps, img_size, n_clip, n_total_frames = read_video(validation_image, video_length, nframes, max_img_size)
+    frame_arrays = np.stack([np.asarray(frame, dtype=np.uint8) for frame in frames], axis=0)
+    return frames, frame_arrays, fps, img_size, n_clip, n_total_frames
 
 
 class DiffuEraser:
@@ -245,7 +316,7 @@ class DiffuEraser:
     def forward(self, validation_image, validation_mask, priori, output_path,
                 max_img_size = 1280, video_length=2, mask_dilation_iter=4,
                 nframes=22, seed=None, revision = None, guidance_scale=None, blended=True,
-                priori_frames=None):
+                priori_frames=None, tensorized_inputs=False):
         validation_prompt = ""  # 
         guidance_scale_final = self.guidance_scale if guidance_scale==None else guidance_scale
 
@@ -253,18 +324,28 @@ class DiffuEraser:
             raise ValueError("The max_img_size must be larger than 256, smaller than 1920.")
 
         ################ read input video ################ 
-        frames, fps, img_size, n_clip, n_total_frames = read_video(validation_image, video_length, nframes, max_img_size)
+        frame_arrays = None
+        mask_arrays = None
+        masked_arrays = None
+        if tensorized_inputs:
+            frames, frame_arrays, fps, img_size, n_clip, n_total_frames = read_video_tensorized(validation_image, video_length, nframes, max_img_size)
+        else:
+            frames, fps, img_size, n_clip, n_total_frames = read_video(validation_image, video_length, nframes, max_img_size)
         video_len = len(frames)
 
         ################     read mask    ################ 
-        validation_masks_input, validation_images_input = read_mask(validation_mask, fps, video_len, img_size, mask_dilation_iter, frames)
+        if tensorized_inputs:
+            validation_masks_input, validation_images_input, mask_arrays, masked_arrays = read_mask_tensorized(
+                validation_mask, fps, video_len, img_size, mask_dilation_iter, frame_arrays
+            )
+        else:
+            validation_masks_input, validation_images_input = read_mask(validation_mask, fps, video_len, img_size, mask_dilation_iter, frames)
   
         ################    read priori   ################  
         if priori_frames is None:
             prioris = read_priori(priori, fps, n_total_frames, img_size)
         else:
-            prioris = priori_frames[:n_total_frames]
-            prioris = [img if img.size == img_size else img.resize(img_size) for img in prioris]
+            prioris = prepare_priori_frames(priori_frames, n_total_frames, img_size)
 
         ## recheck
         n_total_frames = min(min(len(frames), len(validation_masks_input)), len(prioris))
@@ -279,6 +360,13 @@ class DiffuEraser:
         validation_masks_input = resize_frames(validation_masks_input)
         validation_images_input = resize_frames(validation_images_input)
         resized_frames = resize_frames(frames)
+        if tensorized_inputs:
+            frame_arrays = frame_arrays[:n_total_frames]
+            mask_arrays = mask_arrays[:n_total_frames]
+            masked_arrays = masked_arrays[:n_total_frames]
+            validation_images_input_tensor = rgb_arrays_to_normalized_tensor(masked_arrays)
+            validation_masks_input_tensor = pil_images_to_normalized_tensor(validation_masks_input, grayscale=True)
+            priori_tensor = pil_images_to_normalized_tensor(prioris)
 
         ##############################################
         # DiffuEraser inference
@@ -306,14 +394,17 @@ class DiffuEraser:
             prompt_embeds_dtype = torch.float16
         noise_pre = randn_tensor(shape, device=torch.device(self.device), dtype=prompt_embeds_dtype, generator=generator) 
         noise = repeat(noise_pre, "t c h w->(repeat t) c h w", repeat=n_clip)[:real_video_length,...]
-        
+
         ################  prepare priori  ################
-        images_preprocessed = []
-        for image in prioris:
-            image = self.image_processor.preprocess(image, height=tar_height, width=tar_width).to(dtype=torch.float32)
-            image = image.to(device=torch.device(self.device), dtype=torch.float16)
-            images_preprocessed.append(image)
-        pixel_values = torch.cat(images_preprocessed)
+        if tensorized_inputs:
+            pixel_values = priori_tensor.to(device=torch.device(self.device), dtype=torch.float16)
+        else:
+            images_preprocessed = []
+            for image in prioris:
+                image = self.image_processor.preprocess(image, height=tar_height, width=tar_width).to(dtype=torch.float32)
+                image = image.to(device=torch.device(self.device), dtype=torch.float16)
+                images_preprocessed.append(image)
+            pixel_values = torch.cat(images_preprocessed)
 
         with torch.no_grad():
             pixel_values = pixel_values.to(dtype=torch.float16)
@@ -327,16 +418,24 @@ class DiffuEraser:
         timesteps = torch.tensor([0], device=self.device)
         timesteps = timesteps.long()
 
-        validation_masks_input_ori = copy.deepcopy(validation_masks_input)
-        resized_frames_ori = copy.deepcopy(resized_frames)
+        if tensorized_inputs:
+            validation_masks_input_ori = mask_arrays.copy()
+            resized_frames_ori = frame_arrays.copy()
+        else:
+            validation_masks_input_ori = copy.deepcopy(validation_masks_input)
+            resized_frames_ori = copy.deepcopy(resized_frames)
         ################  Pre-inference  ################
         if n_total_frames > nframes*2: ## do pre-inference only when number of input frames is larger than nframes*2
             ## sample
             step = n_total_frames / nframes
             sample_index = [int(i * step) for i in range(nframes)]
             sample_index = sample_index[:22]
-            validation_masks_input_pre = [validation_masks_input[i] for i in sample_index]
-            validation_images_input_pre = [validation_images_input[i] for i in sample_index]
+            if tensorized_inputs:
+                validation_masks_input_pre = validation_masks_input_tensor[sample_index]
+                validation_images_input_pre = validation_images_input_tensor[sample_index]
+            else:
+                validation_masks_input_pre = [validation_masks_input[i] for i in sample_index]
+                validation_images_input_pre = [validation_images_input[i] for i in sample_index]
             latents_pre = torch.stack([latents[i] for i in sample_index])
 
             ## add proiri
@@ -374,9 +473,13 @@ class DiffuEraser:
             black_image = Image.new('L', validation_masks_input[0].size, color=0)
             for i,index in enumerate(sample_index):
                 latents[index] = latents_pre_out[i]
-                validation_masks_input[index] = black_image
-                validation_images_input[index] = images_pre_out[i]
-                resized_frames[index] = images_pre_out[i]
+                if tensorized_inputs:
+                    validation_masks_input_tensor[index] = -1.0
+                    validation_images_input_tensor[index] = pil_images_to_normalized_tensor([images_pre_out[i]])[0]
+                else:
+                    validation_masks_input[index] = black_image
+                    validation_images_input[index] = images_pre_out[i]
+                    resized_frames[index] = images_pre_out[i]
         else:
             latents_pre_out=None
             sample_index=None
@@ -391,8 +494,8 @@ class DiffuEraser:
             images = self.pipeline(
                 num_frames=nframes, 
                 prompt=validation_prompt, 
-                images=validation_images_input, 
-                masks=validation_masks_input, 
+                images=validation_images_input_tensor if tensorized_inputs else validation_images_input, 
+                masks=validation_masks_input_tensor if tensorized_inputs else validation_masks_input, 
                 num_inference_steps=self.num_inference_steps, 
                 generator=generator,
                 guidance_scale=guidance_scale_final,
@@ -405,32 +508,45 @@ class DiffuEraser:
 
         ################ Compose ################
         binary_masks = validation_masks_input_ori
-        mask_blurreds = []
-        if blended:
-            # blur, you can adjust the parameters for better performance
-            for i in range(len(binary_masks)):
-                mask_blurred = cv2.GaussianBlur(np.array(binary_masks[i]), (21, 21), 0)/255.
-                binary_mask = 1-(1-np.array(binary_masks[i])/255.) * (1-mask_blurred)
-                mask_blurreds.append(Image.fromarray((binary_mask*255).astype(np.uint8)))
-            binary_masks = mask_blurreds
-        
-        comp_frames = []
-        for i in range(len(images)):
-            mask = np.expand_dims(np.array(binary_masks[i]),2).repeat(3, axis=2).astype(np.float32)/255.
-            img = (np.array(images[i]).astype(np.uint8) * mask \
-                + np.array(resized_frames_ori[i]).astype(np.uint8) * (1 - mask)).astype(np.uint8)
-            comp_frames.append(Image.fromarray(img))
+        if tensorized_inputs:
+            if blended:
+                blurred_masks = []
+                for i in range(len(binary_masks)):
+                    mask_blurred = cv2.GaussianBlur(binary_masks[i], (21, 21), 0) / 255.
+                    binary_mask = 1 - (1 - binary_masks[i] / 255.) * (1 - mask_blurred)
+                    blurred_masks.append((binary_mask * 255).astype(np.uint8))
+                binary_masks = np.stack(blurred_masks, axis=0)
+            image_arrays = np.stack([np.asarray(image, dtype=np.uint8) for image in images], axis=0)
+            masks_float = binary_masks[:len(images), :, :, None].astype(np.float32) / 255.0
+            comp_arrays = (image_arrays * masks_float + resized_frames_ori[:len(images)].astype(np.float32) * (1 - masks_float)).astype(np.uint8)
+            comp_size = (comp_arrays.shape[2], comp_arrays.shape[1])
+        else:
+            mask_blurreds = []
+            if blended:
+                # blur, you can adjust the parameters for better performance
+                for i in range(len(binary_masks)):
+                    mask_blurred = cv2.GaussianBlur(np.array(binary_masks[i]), (21, 21), 0)/255.
+                    binary_mask = 1-(1-np.array(binary_masks[i])/255.) * (1-mask_blurred)
+                    mask_blurreds.append(Image.fromarray((binary_mask*255).astype(np.uint8)))
+                binary_masks = mask_blurreds
+            
+            comp_frames = []
+            for i in range(len(images)):
+                mask = np.expand_dims(np.array(binary_masks[i]),2).repeat(3, axis=2).astype(np.float32)/255.
+                img = (np.array(images[i]).astype(np.uint8) * mask \
+                    + np.array(resized_frames_ori[i]).astype(np.uint8) * (1 - mask)).astype(np.uint8)
+                comp_frames.append(Image.fromarray(img))
+            comp_size = comp_frames[0].size
 
         default_fps = fps
         writer = cv2.VideoWriter(output_path, cv2.VideoWriter_fourcc(*"mp4v"),
-                            default_fps, comp_frames[0].size)
+                            default_fps, comp_size)
         for f in range(real_video_length):
-            img = np.array(comp_frames[f]).astype(np.uint8)
+            img = comp_arrays[f] if tensorized_inputs else np.array(comp_frames[f]).astype(np.uint8)
             writer.write(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
         writer.release()
         ################################
 
         return output_path
             
-
 

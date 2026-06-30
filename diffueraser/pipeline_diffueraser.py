@@ -670,6 +670,13 @@ class StableDiffusionDiffuEraserPipeline(
                 )
 
     def check_image(self, images, masks, prompt, prompt_embeds):
+        if isinstance(images, torch.Tensor):
+            image_batch_size = 1
+        elif isinstance(images, np.ndarray):
+            image_batch_size = 1
+        else:
+            image_batch_size = None
+
         for image in images:
             image_is_pil = isinstance(image, PIL.Image.Image)
             image_is_tensor = isinstance(image, torch.Tensor)
@@ -709,7 +716,9 @@ class StableDiffusionDiffuEraserPipeline(
                     f"mask must be passed and be one of PIL image, numpy array, torch tensor, list of PIL images, list of numpy arrays or list of torch tensors, but is {type(mask)}"
                 )
 
-        if image_is_pil:
+        if image_batch_size is not None:
+            pass
+        elif image_is_pil:
             image_batch_size = 1
         else:
             image_batch_size = len(image)
@@ -738,6 +747,40 @@ class StableDiffusionDiffuEraserPipeline(
         do_classifier_free_guidance=False,
         guess_mode=False,
     ):
+        if isinstance(images, torch.Tensor):
+            image = images
+            if image.ndim == 3:
+                image = image.unsqueeze(0)
+            if image.ndim != 4:
+                raise ValueError(f"tensor image input must be CHW or BCHW, got shape {tuple(image.shape)}")
+            image = image.to(dtype=torch.float32)
+            if image.max() > 1:
+                image = image / 127.5 - 1.0
+            elif image.min() >= 0:
+                image = image * 2.0 - 1.0
+            image = image.to(device=device, dtype=dtype)
+            return [image]
+
+        if isinstance(images, np.ndarray):
+            image = torch.from_numpy(images)
+            if image.ndim == 3:
+                image = image.unsqueeze(0)
+            if image.ndim != 4:
+                raise ValueError(f"numpy image input must be HWC/CHW or BHWC/BCHW, got shape {tuple(image.shape)}")
+            if image.shape[-1] in (1, 3, 4):
+                image = image.permute(0, 3, 1, 2)
+            return self.prepare_image(
+                images=image,
+                width=width,
+                height=height,
+                batch_size=batch_size,
+                num_images_per_prompt=num_images_per_prompt,
+                device=device,
+                dtype=dtype,
+                do_classifier_free_guidance=do_classifier_free_guidance,
+                guess_mode=guess_mode,
+            )
+
         images_new = []
         for image in images:
             image = self.image_processor.preprocess(image, height=height, width=width).to(dtype=torch.float32)
