@@ -244,7 +244,8 @@ class DiffuEraser:
 
     def forward(self, validation_image, validation_mask, priori, output_path,
                 max_img_size = 1280, video_length=2, mask_dilation_iter=4,
-                nframes=22, seed=None, revision = None, guidance_scale=None, blended=True):
+                nframes=22, seed=None, revision = None, guidance_scale=None, blended=True,
+                priori_frames=None):
         validation_prompt = ""  # 
         guidance_scale_final = self.guidance_scale if guidance_scale==None else guidance_scale
 
@@ -259,7 +260,11 @@ class DiffuEraser:
         validation_masks_input, validation_images_input = read_mask(validation_mask, fps, video_len, img_size, mask_dilation_iter, frames)
   
         ################    read priori   ################  
-        prioris = read_priori(priori, fps, n_total_frames, img_size)
+        if priori_frames is None:
+            prioris = read_priori(priori, fps, n_total_frames, img_size)
+        else:
+            prioris = priori_frames[:n_total_frames]
+            prioris = [img if img.size == img_size else img.resize(img_size) for img in prioris]
 
         ## recheck
         n_total_frames = min(min(len(frames), len(validation_masks_input)), len(prioris))
@@ -427,6 +432,5 @@ class DiffuEraser:
 
         return output_path
             
-
 
 

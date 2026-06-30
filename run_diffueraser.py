@@ -2,8 +2,26 @@ import torch
 import os 
 import time
 import argparse
+from PIL import Image
 from diffueraser.diffueraser import DiffuEraser
 from propainter.inference import Propainter, get_device
+
+
+class MemoryVideoWriter:
+    def __init__(self, cv2_module, frames):
+        self.cv2 = cv2_module
+        self.frames = frames
+        self.opened = True
+
+    def isOpened(self):
+        return self.opened
+
+    def write(self, frame):
+        rgb = self.cv2.cvtColor(frame, self.cv2.COLOR_BGR2RGB)
+        self.frames.append(Image.fromarray(rgb.astype("uint8")))
+
+    def release(self):
+        self.opened = False
 
 def main():
 
@@ -22,6 +40,7 @@ def main():
     parser.add_argument('--vae_path', type=str, default="weights/sd-vae-ft-mse" , help='Path to vae')
     parser.add_argument('--diffueraser_path', type=str, default="weights/diffuEraser" , help='Path to DiffuEraser')
     parser.add_argument('--propainter_model_dir', type=str, default="weights/propainter" , help='Path to priori model')
+    parser.add_argument('--in_memory_priori', action='store_true', help='Keep ProPainter priori frames in memory instead of writing/reading priori.mp4')
     args = parser.parse_args()
                   
     if not os.path.exists(args.save_path):
@@ -39,15 +58,33 @@ def main():
     start_time = time.time()
 
     ## priori
-    propainter.forward(args.input_video, args.input_mask, priori_path, video_length=args.video_length, 
-                        ref_stride=args.ref_stride, neighbor_length=args.neighbor_length, subvideo_length = args.subvideo_length,
-                        mask_dilation = args.mask_dilation_iter) 
+    priori_frames = None
+    if args.in_memory_priori:
+        import propainter.inference as propainter_inference
+
+        priori_frames = []
+        real_video_writer = propainter_inference.cv2.VideoWriter
+
+        def video_writer_factory(*_args, **_kwargs):
+            return MemoryVideoWriter(propainter_inference.cv2, priori_frames)
+
+        propainter_inference.cv2.VideoWriter = video_writer_factory
+        try:
+            propainter.forward(args.input_video, args.input_mask, priori_path, video_length=args.video_length,
+                                ref_stride=args.ref_stride, neighbor_length=args.neighbor_length, subvideo_length = args.subvideo_length,
+                                mask_dilation = args.mask_dilation_iter)
+        finally:
+            propainter_inference.cv2.VideoWriter = real_video_writer
+    else:
+        propainter.forward(args.input_video, args.input_mask, priori_path, video_length=args.video_length, 
+                            ref_stride=args.ref_stride, neighbor_length=args.neighbor_length, subvideo_length = args.subvideo_length,
+                            mask_dilation = args.mask_dilation_iter) 
 
     ## diffueraser
     guidance_scale = None    # The default value is 0.  
     video_inpainting_sd.forward(args.input_video, args.input_mask, priori_path, output_path,
                                 max_img_size = args.max_img_size, video_length=args.video_length, mask_dilation_iter=args.mask_dilation_iter,
-                                guidance_scale=guidance_scale)
+                                guidance_scale=guidance_scale, priori_frames=priori_frames)
     
     end_time = time.time()  
     inference_time = end_time - start_time  
