@@ -1,0 +1,34 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local environments and notebooks
+.venv/
+venv/
+env/
+.ipynb_checkpoints/
+
+# Runtime outputs
+results/
+outputs/
+runs/
+logs/
+*.log
+
+# Downloaded model weights. Keep the README tracked.
+weights/*
+!weights/README.md
+
+# Large model artifacts
+*.ckpt
+*.pth
+*.pt
+*.safetensors
+*.bin
+
+# Media generated during experiments
+*.mp4
+*.mov
+*.avi
+*.mkv
