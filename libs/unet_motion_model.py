@@ -178,6 +178,14 @@ class UNetMotionModel(ModelMixin, ConfigMixin, UNet2DConditionLoadersMixin):
 
     _supports_gradient_checkpointing = True
 
+    def load_lora_adapter(self, state_dict, **kwargs):
+        # Newer diffusers' load_lora_weights dispatches to load_lora_adapter, which this
+        # custom UNet predates; route to the legacy attn-procs loader.
+        kwargs.pop("prefix", None)
+        kwargs.pop("metadata", None)
+        kwargs.pop("hotswap", None)
+        return self.load_attn_procs(state_dict, **kwargs)
+
     @register_to_config
     def __init__(
         self,

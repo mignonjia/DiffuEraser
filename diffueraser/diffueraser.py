@@ -316,7 +316,7 @@ class DiffuEraser:
     def forward(self, validation_image, validation_mask, priori, output_path,
                 max_img_size = 1280, video_length=2, mask_dilation_iter=4,
                 nframes=22, seed=None, revision = None, guidance_scale=None, blended=True,
-                priori_frames=None, tensorized_inputs=False):
+                priori_frames=None, tensorized_inputs=False, compose=True):
         validation_prompt = ""  # 
         guidance_scale_final = self.guidance_scale if guidance_scale==None else guidance_scale
 
@@ -505,6 +505,18 @@ class DiffuEraser:
 
         gc.collect()
         torch.cuda.empty_cache()
+
+        ################ compose=False: output raw full-frame inpaint ################
+        # Skip all compositing with the original; emit the model's raw inpaint so the
+        # downstream 360->720 step owns every blend. `images` are PIL RGB.
+        if not compose:
+            comp_size = images[0].size  # (W, H)
+            writer = cv2.VideoWriter(output_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, comp_size)
+            for f in range(real_video_length):
+                img = np.asarray(images[f], dtype=np.uint8)
+                writer.write(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+            writer.release()
+            return
 
         ################ Compose ################
         binary_masks = validation_masks_input_ori
