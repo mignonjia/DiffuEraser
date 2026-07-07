@@ -3,7 +3,13 @@ import os
 import time
 import argparse
 from PIL import Image
-from diffueraser.diffueraser import DiffuEraser
+from diffueraser.speedups import (
+    apply_dispatch_attention_processors,
+    apply_torch_compile,
+    install_diffusers_attention_backend,
+    install_dispatch_attention_processors,
+    install_lora_adapter_compat_patch,
+)
 from propainter.inference import Propainter, get_device
 
 
@@ -42,8 +48,25 @@ def main():
     parser.add_argument('--propainter_model_dir', type=str, default="weights/propainter" , help='Path to priori model')
     parser.add_argument('--in_memory_priori', action='store_true', help='Keep ProPainter priori frames in memory instead of writing/reading priori.mp4')
     parser.add_argument('--tensorized_inputs', action='store_true', help='Use batched tensor preparation for DiffuEraser inputs')
+    parser.add_argument('--attention_backend', type=str, default='', help='Optional diffusers attention backend, e.g. _flash_3, flash, _native_flash, native')
+    parser.add_argument('--force_fa3_available', action='store_true', help='Treat FlashAttention-3 as available when flash_attn_interface is installed')
+    parser.add_argument('--coerce_attn_bias_mask_to_bool', action='store_true', help='Coerce floating attention bias masks to bool for flash backends')
+    parser.add_argument('--patch_attn_processors_to_dispatch', action='store_true', help='Replace diffusers AttnProcessor2_0 processors with attention_dispatch-backed processors')
+    parser.add_argument('--torch_compile', type=str, default='', help='Comma-separated DiffuEraser pipeline components to torch.compile, e.g. unet,brushnet')
+    parser.add_argument('--torch_compile_kwargs', type=str, default='', help='JSON kwargs for torch.compile. Empty uses reduce-overhead defaults')
     args = parser.parse_args()
-                  
+
+    if args.attention_backend:
+        install_diffusers_attention_backend(
+            args.attention_backend,
+            force_fa3_available=args.force_fa3_available,
+            coerce_attn_bias_mask_to_bool=args.coerce_attn_bias_mask_to_bool,
+        )
+        if args.patch_attn_processors_to_dispatch:
+            install_dispatch_attention_processors(args.attention_backend)
+
+    from diffueraser.diffueraser import DiffuEraser
+
     if not os.path.exists(args.save_path):
         os.makedirs(args.save_path)
     priori_path = os.path.join(args.save_path, "priori.mp4")                        
@@ -53,7 +76,20 @@ def main():
     device = get_device()
     # PCM params
     ckpt = "2-Step"
+    lora_patch_stats = install_lora_adapter_compat_patch()
+    if lora_patch_stats:
+        print(f"DiffuEraser LoRA compat patch: {lora_patch_stats}", flush=True)
     video_inpainting_sd = DiffuEraser(device, args.base_model_path, args.vae_path, args.diffueraser_path, ckpt=ckpt)
+    if args.attention_backend and args.patch_attn_processors_to_dispatch:
+        dispatch_stats = apply_dispatch_attention_processors(video_inpainting_sd.pipeline)
+        print(f"DiffuEraser attention dispatch processors: {dispatch_stats}", flush=True)
+    if args.torch_compile:
+        compile_stats = apply_torch_compile(
+            video_inpainting_sd.pipeline,
+            modules=args.torch_compile,
+            kwargs_json=args.torch_compile_kwargs,
+        )
+        print(f"DiffuEraser torch.compile: {compile_stats}", flush=True)
     propainter = Propainter(args.propainter_model_dir, device=device)
     
     start_time = time.time()
